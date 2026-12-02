@@ -1,0 +1,67 @@
+version: 1
+resources: { vcpus: 2, memory_mib: 4096 }
+setup: |
+  set -e
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates git jq >/dev/null
+  # Go version from go.mod
+  curl -fsSL https://go.dev/dl/go1.27.4.linux-amd64.tar.gz | tar -C /usr/local -xz
+  ln -sf /usr/local/go/bin/go /usr/local/bin/go
+  # Node 24+ (web/package.json engines) and pnpm from packageManager via corepack
+  curl -fsSL https://deb.nodesource.com/setup_24.x | bash - >/dev/null
+  apt-get install -y -qq nodejs >/dev/null
+  npm install -g corepack@latest >/dev/null
+  corepack enable
+  mkdir -p /var/opt/memos && chmod 777 /var/opt/memos
+ports:
+  web: { port: 5230, access: public }
+params:
+  web_url: { port: web }
+env:
+  PUBLIC_URL: ${params.web_url}
+  MEMOS_PORT: "5230"
+  MEMOS_DATA: /var/opt/memos
+  MEMOS_DRIVER: sqlite
+  MEMOS_INSTANCE_URL: ${params.web_url}
+  # Every seed, action and sign-in comes from the same address.
+  MEMOS_RATE_LIMIT: "false"
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+services:
+  web:
+    run: exec ./build/memos
+    health: { http: 5230, path: /healthz }
+    after_build: true
+    reload_on_prepare: true
+personas:
+  admin: { email: admin@example.com }
+  member: { email: member@example.com }
+authentication:
+  run: sandbox/auth.sh
+lifecycle:
+  build:
+    - name: frontend
+      run: cd web && pnpm install --frozen-lockfile && pnpm release
+      inputs: [web]
+    - name: backend
+      run: mkdir -p build && go build -o build/memos ./cmd/memos
+      inputs: [go.mod, go.sum, "**/*.go", server/frontend]
+  prepare:
+    - sh sandbox/personas.sh
+actions:
+  create-memo:
+    description: A new memo written by the given persona. Returns its resource name (memos/<id>).
+    run: sandbox/actions/create-memo.sh
+    input:
+      content: { type: string, required: true, description: "Markdown body of the memo" }
+      visibility: { type: string, default: PRIVATE, enum: [PRIVATE, PROTECTED, PUBLIC] }
+      as: { type: persona, required: true, description: Who writes it }
+    output:
+      memo_name: { type: string, description: "The memo resource name (memos/<id>)" }
+environments:
+  default:
+    description: |
+      A fresh Memos instance on SQLite. The admin persona is the instance's first user (role ADMIN);
+      the member persona is a regular user (role USER) created by the admin. The member has one
+      private memo.
+    seeds:
+      - { id: first_memo, action: create-memo, input: { content: "Hello from the sandbox", as: member } }
